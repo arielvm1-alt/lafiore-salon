@@ -1,0 +1,60 @@
+name: Sincronizar reservas de AgendaPro a AgendaFull
+
+# Durante la transición, copia a AgendaFull las reservas que se agendan en
+# AgendaPro, cada 15 minutos en horario de atención. No usa IA ni gasta tokens:
+# solo llama a la ruta del cron de AgendaFull, que lee AgendaPro y guarda las
+# reservas nuevas. Nunca escribe a clientes.
+#
+# Si la sesión de AgendaPro venció, la ruta responde 401 y este job falla:
+# GitHub te avisa por correo. Se arregla repitiendo scripts/poner-cookie-agendapro.ps1
+# en el proyecto de AgendaFull.
+#
+# Secreto necesario en este repo: AGENDAFULL_CRON_SECRET (el mismo valor de
+# CRON_SECRET en Vercel).
+#
+# GitHub puede atrasar los horarios; no hay nada que dependa de la hora exacta
+# porque la sincronización es idempotente (volver a correrla no duplica).
+
+on:
+  schedule:
+    - cron: '*/15 10-23,0-2 * * *'   # ~07:00 a ~23:00 en Chile (UTC-3/-4)
+  workflow_dispatch:
+    inputs:
+      simular:
+        description: 'Solo simular (no escribe nada)'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: agendafull-sync
+  cancel-in-progress: false
+
+jobs:
+  sincronizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Llamar al cron de reservas
+        env:
+          SECRETO: ${{ secrets.AGENDAFULL_CRON_SECRET }}
+          SIMULAR: ${{ inputs.simular }}
+        run: |
+          if [ -z "$SECRETO" ]; then echo "Falta el secreto AGENDAFULL_CRON_SECRET en este repositorio."; exit 1; fi
+          URL="https://www.agendafull.cl/api/cron/reservas-agendapro"
+          if [ "$SIMULAR" = "true" ]; then URL="$URL?simular=1"; fi
+          code=$(curl -sS -m 280 -o respuesta.json -w "%{http_code}" -H "Authorization: Bearer $SECRETO" "$URL")
+          echo "HTTP $code"
+          # Solo cifras: nunca imprime datos de clientes.
+          python3 - <<'PY'
+          import json
+          try:
+              d = json.load(open('respuesta.json'))
+              ver = {k: d[k] for k in ('simular','enAgendaPro','nuevas','clientesNuevos','estadosActualizados','canceladas','bloqueosAlmuerzo','rechazadas','error') if k in d}
+              print(ver)
+          except Exception as e:
+              print('Respuesta no legible:', e)
+          PY
+          if [ "$code" = "401" ]; then echo "::error::La sesión de AgendaPro venció o el secreto no coincide. Hay que renovar AGENDAPRO_COOKIE."; fi
+          [ "$code" -ge 200 ] && [ "$code" -lt 300 ]
